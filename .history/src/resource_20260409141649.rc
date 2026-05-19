@@ -1,0 +1,6 @@
+#include "resource.h"
+
+STRINGTABLE
+BEGIN
+    IDS_APP_TITLE "AutoShutdown"
+END

@@ -1,0 +1,52 @@
+# Build output
+build/
+out/
+bin/
+Release/
+Debug/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+# Visual Studio / MSBuild
+*.vcxproj.user
+*.suo
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.VC.opendb
+.vs/
+*.ilk
+*.pdb
+*.iobj
+*.ipdb
+
+# Compiled object files
+*.o
+*.obj
+
+# Linker output
+*.exp
+*.lib
+*.map
+
+# Executables
+*.exe
+*.dll
+
+# Windows thumbnail cache
+Thumbs.db
+Desktop.ini
+
+# IDE / editor directories
+.vscode/settings.json
+.idea/
+
+# Log files
+*.log

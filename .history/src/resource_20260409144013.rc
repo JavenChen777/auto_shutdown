@@ -1,0 +1,9 @@
+#include "resource.h"
+
+IDI_APP ICON "..\\icon.ico"
+IDI_TRAY ICON "..\\icon.ico"
+
+STRINGTABLE
+BEGIN
+    IDS_APP_TITLE "AutoShutdown"
+END

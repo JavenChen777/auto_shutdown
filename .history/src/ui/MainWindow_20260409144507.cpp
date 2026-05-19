@@ -1,0 +1,1119 @@
+#include "MainWindow.h"
+
+#include <commctrl.h>
+#include <shellapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <iomanip>
+#include <sstream>
+
+namespace {
+constexpr wchar_t kWindowClass[] = L"AutoShutdownMainWindow";
+
+constexpr COLORREF kColorWindow = RGB(241, 244, 248);
+constexpr COLORREF kColorInput = RGB(255, 255, 255);
+constexpr COLORREF kColorCard = RGB(255, 255, 255);
+constexpr COLORREF kColorShadow = RGB(205, 213, 224);
+constexpr COLORREF kColorBorder = RGB(184, 196, 210);
+constexpr COLORREF kColorText = RGB(15, 23, 33);
+constexpr COLORREF kColorMuted = RGB(64, 76, 89);
+constexpr COLORREF kColorAccent = RGB(24, 103, 155);
+constexpr COLORREF kColorAccentSoft = RGB(214, 232, 244);
+constexpr COLORREF kColorSuccess = RGB(28, 115, 80);
+constexpr COLORREF kColorButtonSecondary = RGB(228, 235, 242);
+
+constexpr int IDC_EDIT_HOURS        = 100;
+constexpr int IDC_EDIT_MINUTES      = 101;
+constexpr int IDC_EDIT_SECONDS      = 102;
+constexpr int IDC_BTN_START         = 103;
+constexpr int IDC_BTN_CANCEL        = 104;
+constexpr int IDC_CMB_ADAPTER       = 105;
+constexpr int IDC_EDIT_THRESHOLD    = 106;
+constexpr int IDC_EDIT_DURATION     = 107;
+constexpr int IDC_CHK_NET_ENABLE    = 108;
+constexpr int IDC_RADIO_SHUTDOWN    = 109;
+constexpr int IDC_RADIO_REBOOT      = 110;
+constexpr int IDC_RADIO_SLEEP       = 111;
+constexpr int IDC_CHK_TRAY          = 112;
+constexpr int IDC_BTN_SAVE          = 113;
+constexpr int IDC_CMB_LANGUAGE      = 114;
+constexpr int IDC_LBL_STATUS        = 115;
+
+constexpr UINT WM_APP_EXECUTE_ACTION = WM_APP + 2;
+
+constexpr int kSecondsPerMinute = 60;
+
+std::wstring localizedAdapterCategory(const std::wstring& category, bool zh) {
+    if (!zh) {
+        return category;
+    }
+
+    if (category == L"Wired") return L"有线网卡";
+    if (category == L"Wireless") return L"无线网卡";
+    if (category == L"Loopback") return L"环回网卡";
+    if (category == L"Tunnel") return L"隧道网卡";
+    return L"其他网卡";
+}
+
+std::wstring localizedActionName(int action, bool zh) {
+    if (zh) {
+        switch (action) {
+        case 1: return L"重启";
+        case 2: return L"睡眠";
+        default: return L"关机";
+        }
+    }
+
+    switch (action) {
+    case 1: return L"reboot";
+    case 2: return L"sleep";
+    default: return L"shutdown";
+    }
+}
+
+std::wstring formatSeconds(int totalSeconds) {
+    int hours = totalSeconds / 3600;
+    int minutes = (totalSeconds % 3600) / 60;
+    int seconds = totalSeconds % 60;
+
+    std::wstringstream ss;
+    ss << std::setfill(L'0')
+       << std::setw(2) << hours << L":"
+       << std::setw(2) << minutes << L":"
+       << std::setw(2) << seconds;
+    return ss.str();
+}
+
+int getEditInt(HWND hwnd, int fallback = 0) {
+    wchar_t buffer[32]{};
+    GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
+    int value = _wtoi(buffer);
+    return value >= 0 ? value : fallback;
+}
+
+double getEditDouble(HWND hwnd, double fallback = 0.0) {
+    wchar_t buffer[64]{};
+    GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
+    wchar_t* end{};
+    double value = wcstod(buffer, &end);
+    return end != buffer ? value : fallback;
+}
+
+HFONT createUiFont(int pointSize, int weight = FW_NORMAL) {
+    HDC screen = GetDC(nullptr);
+    const int height = -MulDiv(pointSize, GetDeviceCaps(screen, LOGPIXELSY), 72);
+    ReleaseDC(nullptr, screen);
+
+    return CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        weight,
+        FALSE,
+        FALSE,
+        FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        DEFAULT_QUALITY,
+        VARIABLE_PITCH,
+        L"Segoe UI");
+}
+
+void shrinkRect(RECT& rect, int dx, int dy) {
+    rect.left += dx;
+    rect.top += dy;
+    rect.right -= dx;
+    rect.bottom -= dy;
+}
+}
+
+bool MainWindow::isChinese() const {
+    return m_settings.data.language == 1;
+}
+
+MainWindow::MainWindow(HINSTANCE hInstance) : m_hInstance(hInstance) {
+    m_scheduler.setOnShutdown([this]() {
+        PostMessageW(m_hwnd, WM_APP_EXECUTE_ACTION, 0, 0);
+    });
+    m_netMonitor.setOnLowTrafficTriggered([this]() {
+        PostMessageW(m_hwnd, WM_APP_EXECUTE_ACTION, 1, 0);
+    });
+}
+
+MainWindow::~MainWindow() {
+    removeTrayIcon();
+    KillTimer(m_hwnd, TIMER_UI_REFRESH);
+    m_netMonitor.stop();
+    m_scheduler.cancel();
+    if (m_fontUiBold) {
+        DeleteObject(m_fontUiBold);
+    }
+    if (m_fontUi) {
+        DeleteObject(m_fontUi);
+    }
+    if (m_brushInput) {
+        DeleteObject(m_brushInput);
+    }
+    if (m_brushWindow) {
+        DeleteObject(m_brushWindow);
+    }
+}
+
+bool MainWindow::create() {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWindow::WndProc;
+    wc.hInstance = m_hInstance;
+    wc.lpszClassName = kWindowClass;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = static_cast<HICON>(LoadImageW(m_hInstance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(m_hInstance, MAKEINTRESOURCEW(IDI_TRAY), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    wc.hbrBackground = nullptr;
+
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    m_hwnd = CreateWindowExW(
+        0,
+        kWindowClass,
+        L"AutoShutdown",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        760,
+        520,
+        nullptr,
+        nullptr,
+        m_hInstance,
+        this);
+
+    return m_hwnd != nullptr;
+}
+
+int MainWindow::run() {
+    ShowWindow(m_hwnd, SW_SHOW);
+    UpdateWindow(m_hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return static_cast<int>(msg.wParam);
+}
+
+LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    MainWindow* self = nullptr;
+
+    if (msg == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<MainWindow*>(create->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->m_hwnd = hwnd;
+    } else {
+        self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        return self->handleMessage(msg, wp, lp);
+    }
+
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT MainWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        createControls();
+        applyTheme();
+        {
+            RECT rect{};
+            GetClientRect(m_hwnd, &rect);
+            layoutControls(rect.right - rect.left, rect.bottom - rect.top);
+        }
+        refreshAdapterList();
+        addTrayIcon();
+
+        SetTimer(m_hwnd, TIMER_UI_REFRESH, TIMER_INTERVAL_MS, nullptr);
+
+        m_netMonitor.setOnTrafficUpdate([](double) {});
+        if (!m_adapters.empty()) {
+            if (m_settings.data.netAdapterIndex == 0) {
+                m_settings.data.netAdapterIndex = m_adapters.front().index;
+            }
+            m_netMonitor.setAdapterIndex(m_settings.data.netAdapterIndex);
+            m_netMonitor.setThreshold(m_settings.data.netThresholdKBps * 1024.0,
+                                      m_settings.data.netDurationMinutes * kSecondsPerMinute);
+            m_netMonitor.setEnabled(m_settings.data.netMonEnabled);
+            m_netMonitor.start();
+        }
+        return 0;
+
+    case WM_SIZE:
+        layoutControls(LOWORD(lp), HIWORD(lp));
+        if (wp == SIZE_MINIMIZED && Button_GetCheck(m_chkMinimizeToTray) == BST_CHECKED) {
+            ShowWindow(m_hwnd, SW_HIDE);
+            showBalloon(
+                isChinese() ? L"自动关机" : L"AutoShutdown",
+                isChinese() ? L"程序仍在通知区域中运行。" : L"The app is still running in the notification area.");
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wp == TIMER_UI_REFRESH) {
+            updateSchedulerStatus(m_scheduler.remainingSeconds());
+            updateNetStatus(m_netMonitor.currentRate(), m_netMonitor.secondsBelowThreshold());
+        }
+        return 0;
+
+    case WM_ERASEBKGND: {
+        RECT rect{};
+        GetClientRect(m_hwnd, &rect);
+        FillRect(reinterpret_cast<HDC>(wp), &rect, m_brushWindow);
+        return 1;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(m_hwnd, &ps);
+        FillRect(hdc, &ps.rcPaint, m_brushWindow);
+        paintSurface(hdc);
+        EndPaint(m_hwnd, &ps);
+        return 0;
+    }
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        HWND control = reinterpret_cast<HWND>(lp);
+        COLORREF textColor = kColorText;
+        if (control == m_lblStatus) {
+            textColor = kColorText;
+        } else if (control == m_lblNetStatus) {
+            textColor = kColorMuted;
+        } else if (control == m_lblCountdown || control == m_grpScheduler || control == m_grpNet || control == m_grpAction) {
+            textColor = kColorText;
+        }
+        SetTextColor(hdc, textColor);
+        SetBkMode(hdc, TRANSPARENT);
+        return reinterpret_cast<LRESULT>(m_brushWindow);
+    }
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetTextColor(hdc, kColorText);
+        SetBkColor(hdc, kColorInput);
+        return reinterpret_cast<LRESULT>(m_brushInput);
+    }
+
+    case WM_DRAWITEM:
+        if (wp == IDC_BTN_START || wp == IDC_BTN_CANCEL || wp == IDC_BTN_SAVE) {
+            drawButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        } else {
+            drawToggleControl(reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+        }
+        return TRUE;
+
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_BTN_START:
+            onStartScheduler();
+            return 0;
+        case IDC_BTN_CANCEL:
+            onCancelScheduler();
+            return 0;
+        case IDC_CHK_NET_ENABLE:
+            if (HIWORD(wp) == BN_CLICKED) {
+                toggleCheckbox(m_chkNetEnable);
+                onToggleNetMonitor(Button_GetCheck(m_chkNetEnable) == BST_CHECKED);
+            }
+            return 0;
+        case IDC_BTN_SAVE:
+            onSaveSettings();
+            return 0;
+        case IDC_CMB_LANGUAGE:
+            if (HIWORD(wp) == CBN_SELCHANGE) {
+                m_settings.data.language = ComboBox_GetCurSel(m_cmbLanguage) == 1 ? 1 : 0;
+                applyTheme();
+                refreshAdapterList();
+                updateSchedulerStatus(m_scheduler.remainingSeconds());
+                updateNetStatus(m_netMonitor.currentRate(), m_netMonitor.secondsBelowThreshold());
+            }
+            return 0;
+        case IDC_LBL_STATUS:
+            if (HIWORD(wp) == STN_DBLCLK) {
+                MessageBoxW(
+                    m_hwnd,
+                    isChinese() ? L"作者：零壹元" : L"Author: 零壹元",
+                    isChinese() ? L"隐藏信息" : L"Hidden Info",
+                    MB_OK | MB_ICONINFORMATION);
+            }
+            return 0;
+        case IDC_RADIO_SHUTDOWN:
+        case IDC_RADIO_REBOOT:
+        case IDC_RADIO_SLEEP:
+            if (HIWORD(wp) == BN_CLICKED) {
+                setSelectedActionControl(LOWORD(wp));
+            }
+            onActionChanged();
+            return 0;
+        case IDC_CHK_TRAY:
+            if (HIWORD(wp) == BN_CLICKED) {
+                toggleCheckbox(m_chkMinimizeToTray);
+            }
+            return 0;
+        case IDM_TRAY_RESTORE:
+            ShowWindow(m_hwnd, SW_RESTORE);
+            ShowWindow(m_hwnd, SW_SHOW);
+            SetForegroundWindow(m_hwnd);
+            return 0;
+        case IDM_TRAY_EXIT:
+            DestroyWindow(m_hwnd);
+            return 0;
+        default:
+            return 0;
+        }
+
+    case WM_CLOSE:
+        if (Button_GetCheck(m_chkMinimizeToTray) == BST_CHECKED) {
+            ShowWindow(m_hwnd, SW_HIDE);
+            return 0;
+        }
+        DestroyWindow(m_hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+
+    case WM_APP_EXECUTE_ACTION:
+        onShutdownTriggered();
+        return 0;
+
+    case WM_TRAYICON:
+        if (lp == WM_LBUTTONDBLCLK) {
+            ShowWindow(m_hwnd, SW_RESTORE);
+            ShowWindow(m_hwnd, SW_SHOW);
+            SetForegroundWindow(m_hwnd);
+            return 0;
+        }
+        if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, IDM_TRAY_RESTORE, isChinese() ? L"恢复窗口" : L"Restore");
+            AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, isChinese() ? L"退出" : L"Exit");
+            SetForegroundWindow(m_hwnd);
+            TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, m_hwnd, nullptr);
+            DestroyMenu(menu);
+            return 0;
+        }
+        break;
+    }
+
+    return DefWindowProcW(m_hwnd, msg, wp, lp);
+}
+
+void MainWindow::createControls() {
+    ensureUiResources();
+
+    m_grpScheduler = CreateWindowExW(0, L"STATIC", L"Scheduled Shutdown",
+        WS_CHILD | WS_VISIBLE,
+        12, 12, 350, 180, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_lblHours = CreateWindowExW(0, L"STATIC", L"Hours",
+        WS_CHILD | WS_VISIBLE,
+        24, 42, 60, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_editHours = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
+        WS_CHILD | WS_VISIBLE | ES_NUMBER,
+        24, 66, 70, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_HOURS)), m_hInstance, nullptr);
+    m_lblMinutes = CreateWindowExW(0, L"STATIC", L"Minutes",
+        WS_CHILD | WS_VISIBLE,
+        110, 42, 60, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_editMinutes = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"30",
+        WS_CHILD | WS_VISIBLE | ES_NUMBER,
+        110, 66, 70, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_MINUTES)), m_hInstance, nullptr);
+    m_lblSeconds = CreateWindowExW(0, L"STATIC", L"Seconds",
+        WS_CHILD | WS_VISIBLE,
+        196, 42, 60, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_editSeconds = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0",
+        WS_CHILD | WS_VISIBLE | ES_NUMBER,
+        196, 66, 70, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_SECONDS)), m_hInstance, nullptr);
+    m_btnStart = CreateWindowExW(0, L"BUTTON", L"Start Countdown",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        24, 108, 120, 30, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_START)), m_hInstance, nullptr);
+    m_btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        156, 108, 90, 30, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CANCEL)), m_hInstance, nullptr);
+    m_lblCountdown = CreateWindowExW(0, L"STATIC", L"Countdown: idle",
+        WS_CHILD | WS_VISIBLE,
+        24, 148, 280, 24, m_hwnd, nullptr, m_hInstance, nullptr);
+
+    m_grpNet = CreateWindowExW(0, L"STATIC", L"Network Monitor",
+        WS_CHILD | WS_VISIBLE,
+        376, 12, 360, 220, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_lblAdapter = CreateWindowExW(0, L"STATIC", L"Adapter",
+        WS_CHILD | WS_VISIBLE,
+        388, 42, 60, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_cmbAdapter = CreateWindowExW(0, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        388, 66, 330, 200, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CMB_ADAPTER)), m_hInstance, nullptr);
+    m_lblThreshold = CreateWindowExW(0, L"STATIC", L"Threshold",
+        WS_CHILD | WS_VISIBLE,
+        388, 102, 70, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_editThreshold = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"10",
+        WS_CHILD | WS_VISIBLE,
+        388, 126, 90, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_THRESHOLD)), m_hInstance, nullptr);
+    m_lblKBps = CreateWindowExW(0, L"STATIC", L"KB/s",
+        WS_CHILD | WS_VISIBLE,
+        488, 129, 50, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_lblDuration = CreateWindowExW(0, L"STATIC", L"Low receive duration",
+        WS_CHILD | WS_VISIBLE,
+        552, 102, 120, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_editDuration = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1",
+        WS_CHILD | WS_VISIBLE | ES_NUMBER,
+        552, 126, 70, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_DURATION)), m_hInstance, nullptr);
+    m_lblSec = CreateWindowExW(0, L"STATIC", L"min",
+        WS_CHILD | WS_VISIBLE,
+        632, 129, 30, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_chkNetEnable = CreateWindowExW(0, L"BUTTON", L"Enable automatic action when receive traffic stays low",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        388, 162, 300, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_NET_ENABLE)), m_hInstance, nullptr);
+    m_progressNet = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+        WS_CHILD | WS_VISIBLE,
+        388, 192, 330, 18, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_lblNetStatus = CreateWindowExW(0, L"STATIC", L"Network: waiting for samples",
+        WS_CHILD | WS_VISIBLE,
+        388, 214, 330, 20, m_hwnd, nullptr, m_hInstance, nullptr);
+
+    m_grpAction = CreateWindowExW(0, L"STATIC", L"Action",
+        WS_CHILD | WS_VISIBLE,
+        12, 204, 350, 110, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_radioShutdown = CreateWindowExW(0, L"BUTTON", L"Shutdown",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        24, 232, 100, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RADIO_SHUTDOWN)), m_hInstance, nullptr);
+    m_radioReboot = CreateWindowExW(0, L"BUTTON", L"Reboot",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        132, 232, 100, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RADIO_REBOOT)), m_hInstance, nullptr);
+    m_radioSleep = CreateWindowExW(0, L"BUTTON", L"Sleep",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        240, 232, 100, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RADIO_SLEEP)), m_hInstance, nullptr);
+
+    m_lblLanguage = CreateWindowExW(0, L"STATIC", L"Language",
+        WS_CHILD | WS_VISIBLE,
+        220, 332, 80, 24, m_hwnd, nullptr, m_hInstance, nullptr);
+    m_cmbLanguage = CreateWindowExW(0, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        300, 330, 130, 160, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CMB_LANGUAGE)), m_hInstance, nullptr);
+    m_chkMinimizeToTray = CreateWindowExW(0, L"BUTTON", L"Minimize/close to tray",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        24, 332, 180, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_TRAY)), m_hInstance, nullptr);
+    m_btnSave = CreateWindowExW(0, L"BUTTON", L"Save Settings",
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        24, 368, 120, 30, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SAVE)), m_hInstance, nullptr);
+    m_lblStatus = CreateWindowExW(0, L"STATIC", L"Ready",
+        WS_CHILD | WS_VISIBLE | SS_NOTIFY,
+        24, 410, 690, 24, m_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), m_hInstance, nullptr);
+
+    SendMessageW(m_progressNet, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    SendMessageW(m_progressNet, PBM_SETBKCOLOR, 0, static_cast<LPARAM>(RGB(214, 224, 234)));
+    SendMessageW(m_progressNet, PBM_SETBARCOLOR, 0, static_cast<LPARAM>(kColorAccent));
+    ComboBox_AddString(m_cmbLanguage, L"English");
+    ComboBox_AddString(m_cmbLanguage, L"中文");
+    ComboBox_SetCurSel(m_cmbLanguage, isChinese() ? 1 : 0);
+
+    HWND regularControls[] = {
+        m_lblHours, m_editHours, m_lblMinutes, m_editMinutes, m_lblSeconds, m_editSeconds,
+        m_btnStart, m_btnCancel, m_lblAdapter, m_cmbAdapter, m_lblThreshold, m_editThreshold,
+        m_lblKBps, m_lblDuration, m_editDuration, m_lblSec, m_chkNetEnable, m_lblNetStatus,
+        m_radioShutdown, m_radioReboot, m_radioSleep, m_lblLanguage, m_cmbLanguage,
+        m_chkMinimizeToTray, m_btnSave
+    };
+    for (HWND control : regularControls) {
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(m_fontUi), TRUE);
+    }
+
+    HWND emphasisControls[] = {m_grpScheduler, m_grpNet, m_grpAction, m_lblCountdown, m_lblStatus};
+    for (HWND control : emphasisControls) {
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(m_fontUiBold), TRUE);
+    }
+
+    SetWindowTextW(m_editHours, L"0");
+    SetWindowTextW(m_editMinutes, std::to_wstring(m_settings.data.schedulerSeconds / 60).c_str());
+    SetWindowTextW(m_editSeconds, L"0");
+    SetWindowTextW(m_editThreshold, std::to_wstring(static_cast<int>(m_settings.data.netThresholdKBps)).c_str());
+    SetWindowTextW(m_editDuration, std::to_wstring(m_settings.data.netDurationMinutes).c_str());
+
+    Button_SetCheck(m_chkNetEnable, m_settings.data.netMonEnabled ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(m_chkMinimizeToTray, m_settings.data.minimizeToTray ? BST_CHECKED : BST_UNCHECKED);
+
+    switch (m_settings.data.action) {
+    case 1:
+        Button_SetCheck(m_radioReboot, BST_CHECKED);
+        break;
+    case 2:
+        Button_SetCheck(m_radioSleep, BST_CHECKED);
+        break;
+    default:
+        Button_SetCheck(m_radioShutdown, BST_CHECKED);
+        break;
+    }
+}
+
+void MainWindow::layoutControls(int cx, int cy) {
+    if (!m_grpScheduler) {
+        return;
+    }
+
+    const int margin = 20;
+    const int gap = 16;
+    const int contentWidth = (std::max)(680, cx - margin * 2);
+    const int leftWidth = (std::max)(320, (contentWidth - gap) * 45 / 100);
+    const int rightWidth = contentWidth - leftWidth - gap;
+    const int schedulerHeight = 188;
+    const int actionHeight = 112;
+    const int netHeight = 232;
+    const int top = 18;
+    const int leftX = margin;
+    const int rightX = leftX + leftWidth + gap;
+    const int actionY = top + schedulerHeight + 14;
+    const int footerY = actionY + actionHeight + 18;
+    m_rectScheduler = {leftX, top, leftX + leftWidth, top + schedulerHeight};
+    m_rectNet = {rightX, top, rightX + rightWidth, top + netHeight};
+    m_rectAction = {leftX, actionY, leftX + leftWidth, actionY + actionHeight};
+    m_rectStatus = {leftX, cy - 58, cx - margin, cy - 14};
+
+    MoveWindow(m_grpScheduler, leftX, top, leftWidth, schedulerHeight, TRUE);
+    MoveWindow(m_lblHours, leftX + 22, top + 40, 72, 20, TRUE);
+    MoveWindow(m_editHours, leftX + 22, top + 64, 82, 30, TRUE);
+    MoveWindow(m_lblMinutes, leftX + 118, top + 40, 72, 20, TRUE);
+    MoveWindow(m_editMinutes, leftX + 118, top + 64, 82, 30, TRUE);
+    MoveWindow(m_lblSeconds, leftX + 214, top + 40, 72, 20, TRUE);
+    MoveWindow(m_editSeconds, leftX + 214, top + 64, 82, 30, TRUE);
+    MoveWindow(m_btnStart, leftX + 22, top + 112, 136, 36, TRUE);
+    MoveWindow(m_btnCancel, leftX + 170, top + 112, 108, 36, TRUE);
+    MoveWindow(m_lblCountdown, leftX + 22, top + 154, leftWidth - 44, 24, TRUE);
+
+    MoveWindow(m_grpNet, rightX, top, rightWidth, netHeight, TRUE);
+    MoveWindow(m_lblAdapter, rightX + 20, top + 40, 72, 20, TRUE);
+    MoveWindow(m_cmbAdapter, rightX + 20, top + 64, rightWidth - 40, 240, TRUE);
+    MoveWindow(m_lblThreshold, rightX + 20, top + 106, 76, 20, TRUE);
+    MoveWindow(m_editThreshold, rightX + 20, top + 130, 92, 30, TRUE);
+    MoveWindow(m_lblKBps, rightX + 124, top + 135, 48, 20, TRUE);
+    MoveWindow(m_lblDuration, rightX + rightWidth - 180, top + 106, 140, 20, TRUE);
+    MoveWindow(m_editDuration, rightX + rightWidth - 180, top + 130, 72, 30, TRUE);
+    MoveWindow(m_lblSec, rightX + rightWidth - 100, top + 135, 36, 20, TRUE);
+    MoveWindow(m_chkNetEnable, rightX + 20, top + 168, rightWidth - 40, 24, TRUE);
+    MoveWindow(m_progressNet, rightX + 20, top + 198, rightWidth - 40, 18, TRUE);
+    MoveWindow(m_lblNetStatus, rightX + 20, top + 220, rightWidth - 40, 20, TRUE);
+
+    MoveWindow(m_grpAction, leftX, actionY, leftWidth, actionHeight, TRUE);
+    MoveWindow(m_radioShutdown, leftX + 22, actionY + 44, 96, 24, TRUE);
+    MoveWindow(m_radioReboot, leftX + 126, actionY + 44, 96, 24, TRUE);
+    MoveWindow(m_radioSleep, leftX + 230, actionY + 44, 96, 24, TRUE);
+
+    MoveWindow(m_chkMinimizeToTray, leftX, footerY, 220, 24, TRUE);
+    MoveWindow(m_lblLanguage, leftX + 252, footerY, 72, 24, TRUE);
+    MoveWindow(m_cmbLanguage, leftX + 328, footerY - 2, 132, 240, TRUE);
+    MoveWindow(m_btnSave, leftX, footerY + 38, 136, 36, TRUE);
+    MoveWindow(m_lblStatus, m_rectStatus.left + 16, m_rectStatus.top + 11, (m_rectStatus.right - m_rectStatus.left) - 32, 22, TRUE);
+
+    InvalidateRect(m_hwnd, nullptr, TRUE);
+}
+
+void MainWindow::applyTheme() {
+    const bool zh = isChinese();
+
+    SetWindowTextW(m_hwnd, zh ? L"自动关机" : L"AutoShutdown");
+    SetWindowTextW(m_grpScheduler, zh ? L"定时操作" : L"Scheduled Shutdown");
+    SetWindowTextW(m_lblHours, zh ? L"小时" : L"Hours");
+    SetWindowTextW(m_lblMinutes, zh ? L"分钟" : L"Minutes");
+    SetWindowTextW(m_lblSeconds, zh ? L"秒" : L"Seconds");
+    SetWindowTextW(m_btnStart, zh ? L"开始倒计时" : L"Start Countdown");
+    SetWindowTextW(m_btnCancel, zh ? L"取消" : L"Cancel");
+
+    SetWindowTextW(m_grpNet, zh ? L"网卡监控" : L"Network Monitor");
+    SetWindowTextW(m_lblAdapter, zh ? L"网卡" : L"Adapter");
+    SetWindowTextW(m_lblThreshold, zh ? L"阈值" : L"Threshold");
+    SetWindowTextW(m_lblDuration, zh ? L"低接收持续时间" : L"Low receive duration");
+    SetWindowTextW(m_lblSec, zh ? L"分钟" : L"min");
+    SetWindowTextW(m_chkNetEnable, zh ? L"接收流量持续低于阈值时自动执行操作" : L"Enable automatic action when receive traffic stays low");
+
+    SetWindowTextW(m_grpAction, zh ? L"执行动作" : L"Action");
+    SetWindowTextW(m_radioShutdown, zh ? L"关机" : L"Shutdown");
+    SetWindowTextW(m_radioReboot, zh ? L"重启" : L"Reboot");
+    SetWindowTextW(m_radioSleep, zh ? L"睡眠" : L"Sleep");
+
+    SetWindowTextW(m_lblLanguage, zh ? L"语言" : L"Language");
+    SetWindowTextW(m_chkMinimizeToTray, zh ? L"最小化/关闭到托盘" : L"Minimize/close to tray");
+    SetWindowTextW(m_btnSave, zh ? L"保存设置" : L"Save Settings");
+
+    updateSchedulerStatus(m_scheduler.remainingSeconds());
+    if (!m_adapters.empty()) {
+        updateNetStatus(m_netMonitor.currentRate(), m_netMonitor.secondsBelowThreshold());
+    } else {
+        SetWindowTextW(m_lblNetStatus, zh ? L"未发现可用网卡。" : L"No active network adapters were found.");
+    }
+    SetWindowTextW(m_lblStatus, zh ? L"就绪。可配置倒计时或网卡监控触发操作。" : L"Ready. Configure a countdown or network-triggered action.");
+
+    if (m_trayAdded) {
+        wcscpy_s(m_nid.szTip, zh ? L"自动关机" : L"AutoShutdown");
+        Shell_NotifyIconW(NIM_MODIFY, &m_nid);
+    }
+
+    InvalidateRect(m_hwnd, nullptr, TRUE);
+}
+
+void MainWindow::ensureUiResources() {
+    if (!m_fontUi) {
+        m_fontUi = createUiFont(11);
+    }
+    if (!m_fontUiBold) {
+        m_fontUiBold = createUiFont(11, FW_BOLD);
+    }
+    if (!m_brushWindow) {
+        m_brushWindow = CreateSolidBrush(kColorWindow);
+    }
+    if (!m_brushInput) {
+        m_brushInput = CreateSolidBrush(kColorInput);
+    }
+}
+
+void MainWindow::paintSurface(HDC hdc) {
+    drawCard(hdc, m_rectScheduler, RGB(56, 110, 163));
+    drawCard(hdc, m_rectNet, kColorAccent);
+    drawCard(hdc, m_rectAction, kColorSuccess);
+    drawCard(hdc, m_rectStatus, kColorAccent);
+}
+
+void MainWindow::drawCard(HDC hdc, const RECT& rect, COLORREF accentColor) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) {
+        return;
+    }
+
+    RECT shadowRect = rect;
+    OffsetRect(&shadowRect, 0, 3);
+
+    HBRUSH shadowBrush = CreateSolidBrush(kColorShadow);
+    HBRUSH cardBrush = CreateSolidBrush(kColorCard);
+    HBRUSH accentBrush = CreateSolidBrush(accentColor == kColorAccent ? kColorAccentSoft : accentColor);
+    HPEN borderPen = CreatePen(PS_SOLID, 1, kColorBorder);
+    HPEN noPen = static_cast<HPEN>(GetStockObject(NULL_PEN));
+
+    SelectObject(hdc, noPen);
+    SelectObject(hdc, shadowBrush);
+    RoundRect(hdc, shadowRect.left, shadowRect.top, shadowRect.right, shadowRect.bottom, 18, 18);
+
+    SelectObject(hdc, borderPen);
+    SelectObject(hdc, cardBrush);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 18, 18);
+
+    RECT accentRect = rect;
+    accentRect.bottom = accentRect.top + 7;
+    shrinkRect(accentRect, 1, 1);
+    SelectObject(hdc, noPen);
+    SelectObject(hdc, accentBrush);
+    RoundRect(hdc, accentRect.left, accentRect.top, accentRect.right, accentRect.bottom + 8, 18, 18);
+
+    DeleteObject(borderPen);
+    DeleteObject(accentBrush);
+    DeleteObject(cardBrush);
+    DeleteObject(shadowBrush);
+}
+
+void MainWindow::drawButton(const DRAWITEMSTRUCT* drawItem) {
+    if (!drawItem || drawItem->CtlType != ODT_BUTTON) {
+        return;
+    }
+
+    const bool isPrimary = drawItem->CtlID == IDC_BTN_START || drawItem->CtlID == IDC_BTN_SAVE;
+    const bool isPressed = (drawItem->itemState & ODS_SELECTED) != 0;
+    const bool isHot = (drawItem->itemState & ODS_HOTLIGHT) != 0;
+    const bool isDisabled = (drawItem->itemState & ODS_DISABLED) != 0;
+
+    COLORREF fill = isPrimary ? kColorAccent : kColorButtonSecondary;
+    COLORREF border = isPrimary ? kColorAccent : kColorBorder;
+    COLORREF text = isPrimary ? RGB(255, 255, 255) : kColorText;
+
+    if (drawItem->CtlID == IDC_BTN_SAVE) {
+        fill = kColorSuccess;
+        border = kColorSuccess;
+    }
+
+    if (isPressed) {
+        fill = RGB(
+            (std::max)(0, static_cast<int>(GetRValue(fill)) - 18),
+            (std::max)(0, static_cast<int>(GetGValue(fill)) - 18),
+            (std::max)(0, static_cast<int>(GetBValue(fill)) - 18));
+    } else if (isHot && !isDisabled) {
+        fill = isPrimary ? RGB(31, 118, 176) : RGB(217, 227, 236);
+    }
+
+    if (isDisabled) {
+        fill = RGB(214, 220, 226);
+        border = fill;
+        text = RGB(120, 130, 140);
+    }
+
+    HDC hdc = drawItem->hDC;
+    RECT rect = drawItem->rcItem;
+
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HBRUSH focusBrush = CreateSolidBrush(kColorWindow);
+    HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, pen));
+    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(hdc, brush));
+
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text);
+    SelectObject(hdc, m_fontUiBold);
+
+    wchar_t caption[128]{};
+    GetWindowTextW(drawItem->hwndItem, caption, static_cast<int>(std::size(caption)));
+    DrawTextW(hdc, caption, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    if ((drawItem->itemState & ODS_FOCUS) != 0) {
+        RECT focusRect = rect;
+        shrinkRect(focusRect, 4, 4);
+        SelectObject(hdc, focusBrush);
+        FrameRect(hdc, &focusRect, focusBrush);
+    }
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(focusBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void MainWindow::drawToggleControl(const DRAWITEMSTRUCT* drawItem) {
+    if (!drawItem || drawItem->CtlType != ODT_BUTTON) {
+        return;
+    }
+
+    const bool isRadio = drawItem->CtlID == IDC_RADIO_SHUTDOWN ||
+                         drawItem->CtlID == IDC_RADIO_REBOOT ||
+                         drawItem->CtlID == IDC_RADIO_SLEEP;
+    const bool isChecked = Button_GetCheck(drawItem->hwndItem) == BST_CHECKED;
+    const bool isPressed = (drawItem->itemState & ODS_SELECTED) != 0;
+    const bool isDisabled = (drawItem->itemState & ODS_DISABLED) != 0;
+    const bool isFocused = (drawItem->itemState & ODS_FOCUS) != 0;
+
+    HDC hdc = drawItem->hDC;
+    RECT rect = drawItem->rcItem;
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, isDisabled ? RGB(120, 130, 140) : kColorText);
+    SelectObject(hdc, m_fontUi);
+
+    RECT indicator = rect;
+    indicator.right = indicator.left + 20;
+    indicator.top += 2;
+    indicator.bottom = indicator.top + 20;
+
+    COLORREF outline = isChecked ? kColorAccent : kColorBorder;
+    COLORREF fill = isChecked ? kColorAccent : kColorCard;
+    if (isPressed && !isDisabled) {
+        fill = isChecked ? RGB(17, 88, 137) : RGB(218, 225, 233);
+    }
+    if (isDisabled) {
+        outline = RGB(190, 198, 206);
+        fill = RGB(232, 236, 240);
+    }
+
+    HPEN pen = CreatePen(PS_SOLID, 1, outline);
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, pen));
+    HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(hdc, brush));
+
+    if (isRadio) {
+        Ellipse(hdc, indicator.left, indicator.top, indicator.right, indicator.bottom);
+        if (isChecked) {
+            RECT dot = indicator;
+            shrinkRect(dot, 5, 5);
+            HBRUSH dotBrush = CreateSolidBrush(RGB(255, 255, 255));
+            HBRUSH oldDotBrush = static_cast<HBRUSH>(SelectObject(hdc, dotBrush));
+            Ellipse(hdc, dot.left, dot.top, dot.right, dot.bottom);
+            SelectObject(hdc, oldDotBrush);
+            DeleteObject(dotBrush);
+        }
+    } else {
+        RoundRect(hdc, indicator.left, indicator.top, indicator.right, indicator.bottom, 6, 6);
+        if (isChecked) {
+            HPEN checkPen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+            HPEN oldCheckPen = static_cast<HPEN>(SelectObject(hdc, checkPen));
+            MoveToEx(hdc, indicator.left + 4, indicator.top + 10, nullptr);
+            LineTo(hdc, indicator.left + 8, indicator.top + 14);
+            LineTo(hdc, indicator.left + 15, indicator.top + 6);
+            SelectObject(hdc, oldCheckPen);
+            DeleteObject(checkPen);
+        }
+    }
+
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+
+    RECT textRect = rect;
+    textRect.left += 28;
+    wchar_t caption[160]{};
+    GetWindowTextW(drawItem->hwndItem, caption, static_cast<int>(std::size(caption)));
+    DrawTextW(hdc, caption, -1, &textRect, DT_VCENTER | DT_SINGLELINE | DT_LEFT);
+
+    if (isFocused) {
+        RECT focusRect = rect;
+        shrinkRect(focusRect, 1, 1);
+        DrawFocusRect(hdc, &focusRect);
+    }
+}
+
+void MainWindow::toggleCheckbox(HWND control) {
+    const UINT nextState = Button_GetCheck(control) == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED;
+    Button_SetCheck(control, nextState);
+    InvalidateRect(control, nullptr, TRUE);
+}
+
+void MainWindow::setSelectedActionControl(int controlId) {
+    Button_SetCheck(m_radioShutdown, controlId == IDC_RADIO_SHUTDOWN ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(m_radioReboot, controlId == IDC_RADIO_REBOOT ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(m_radioSleep, controlId == IDC_RADIO_SLEEP ? BST_CHECKED : BST_UNCHECKED);
+
+    InvalidateRect(m_radioShutdown, nullptr, TRUE);
+    InvalidateRect(m_radioReboot, nullptr, TRUE);
+    InvalidateRect(m_radioSleep, nullptr, TRUE);
+}
+
+void MainWindow::refreshAdapterList() {
+    const bool zh = isChinese();
+    m_adapters = NetworkMonitor::enumerateAdapters();
+    ComboBox_ResetContent(m_cmbAdapter);
+
+    int selectedIndex = 0;
+    for (size_t index = 0; index < m_adapters.size(); ++index) {
+        const auto& adapter = m_adapters[index];
+        std::wstring label;
+        if (!adapter.category.empty()) {
+            label += localizedAdapterCategory(adapter.category, zh);
+            label += L" | ";
+        }
+        label += adapter.name;
+        if (!adapter.description.empty()) {
+            label += L" - ";
+            label += adapter.description;
+        }
+        int item = ComboBox_AddString(m_cmbAdapter, label.c_str());
+        ComboBox_SetItemData(m_cmbAdapter, item, adapter.index);
+        if (adapter.index == m_settings.data.netAdapterIndex) {
+            selectedIndex = static_cast<int>(index);
+        }
+    }
+
+    if (!m_adapters.empty()) {
+        ComboBox_SetCurSel(m_cmbAdapter, selectedIndex);
+    } else {
+        SetWindowTextW(m_lblNetStatus, zh ? L"未发现可用网卡。" : L"No active network adapters were found.");
+    }
+}
+
+void MainWindow::updateSchedulerStatus(int remainingSec) {
+    const bool zh = isChinese();
+    if (remainingSec > 0) {
+        std::wstring text = zh ? L"倒计时：" : L"Countdown: ";
+        text += formatSeconds(remainingSec);
+        SetWindowTextW(m_lblCountdown, text.c_str());
+    } else {
+        SetWindowTextW(m_lblCountdown, zh ? L"倒计时：未启动" : L"Countdown: idle");
+    }
+}
+
+void MainWindow::updateNetStatus(double rate, int belowSec) {
+    const bool zh = isChinese();
+    std::wstringstream ss;
+    ss << (zh ? L"接收速度：" : L"Receive: ") << std::fixed << std::setprecision(2) << (rate / 1024.0)
+       << L" KB/s";
+    if (Button_GetCheck(m_chkNetEnable) == BST_CHECKED) {
+        int durationMinutes = getEditInt(m_editDuration, 1);
+        if (durationMinutes < 1) {
+            durationMinutes = 1;
+        }
+        int durationSeconds = durationMinutes * kSecondsPerMinute;
+        double belowMinutes = static_cast<double>(belowSec) / kSecondsPerMinute;
+        ss << (zh ? L"，持续低于阈值 " : L", below threshold for ")
+           << std::fixed << std::setprecision(1)
+           << belowMinutes << L" / " << durationMinutes << (zh ? L" 分钟" : L" min");
+        int percent = durationSeconds > 0 ? (belowSec * 100) / durationSeconds : 0;
+        if (percent > 100) {
+            percent = 100;
+        }
+        SendMessageW(m_progressNet, PBM_SETPOS, percent, 0);
+    } else {
+        SendMessageW(m_progressNet, PBM_SETPOS, 0, 0);
+    }
+    SetWindowTextW(m_lblNetStatus, ss.str().c_str());
+}
+
+void MainWindow::onShutdownTriggered() {
+    onSaveSettings();
+
+    const bool zh = isChinese();
+    bool ok = false;
+    switch (m_settings.data.action) {
+    case 1:
+        ok = ShutdownScheduler::doReboot();
+        break;
+    case 2:
+        ok = ShutdownScheduler::doSleep();
+        break;
+    default:
+        ok = ShutdownScheduler::doShutdown();
+        break;
+    }
+
+    if (!ok) {
+        std::wstring msg = zh ? L"执行" : L"Failed to perform ";
+        msg += localizedActionName(m_settings.data.action, zh);
+        msg += zh ? L"失败，请尝试以足够权限运行程序。" : L". Try running the app with sufficient privileges.";
+        MessageBoxW(m_hwnd, msg.c_str(), zh ? L"自动关机" : L"AutoShutdown", MB_ICONERROR | MB_OK);
+    }
+}
+
+void MainWindow::onStartScheduler() {
+    const bool zh = isChinese();
+    int hours = getEditInt(m_editHours);
+    int minutes = getEditInt(m_editMinutes);
+    int seconds = getEditInt(m_editSeconds);
+    int totalSeconds = hours * 3600 + minutes * 60 + seconds;
+
+    if (totalSeconds <= 0) {
+        MessageBoxW(m_hwnd,
+            zh ? L"请输入大于 0 的倒计时时间。" : L"Enter a shutdown time greater than zero.",
+            zh ? L"自动关机" : L"AutoShutdown",
+            MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    m_scheduler.schedule(totalSeconds);
+    updateSchedulerStatus(totalSeconds);
+    SetWindowTextW(m_lblStatus, zh ? L"倒计时已开始。" : L"Countdown started.");
+}
+
+void MainWindow::onCancelScheduler() {
+    m_scheduler.cancel();
+    updateSchedulerStatus(0);
+    SetWindowTextW(m_lblStatus, isChinese() ? L"倒计时已取消。" : L"Countdown cancelled.");
+}
+
+void MainWindow::onApplyNetMonitor() {
+    int selected = ComboBox_GetCurSel(m_cmbAdapter);
+    if (selected == CB_ERR || selected < 0 || selected >= static_cast<int>(m_adapters.size())) {
+        return;
+    }
+
+    double thresholdKBps = getEditDouble(m_editThreshold, 10.0);
+    int durationMinutes = getEditInt(m_editDuration, 1);
+    if (durationMinutes < 1) {
+        durationMinutes = 1;
+    }
+    DWORD adapterIndex = static_cast<DWORD>(ComboBox_GetItemData(m_cmbAdapter, selected));
+
+    m_netMonitor.setAdapterIndex(adapterIndex);
+    m_netMonitor.setThreshold(thresholdKBps * 1024.0, durationMinutes * kSecondsPerMinute);
+}
+
+void MainWindow::onToggleNetMonitor(bool enable) {
+    onApplyNetMonitor();
+    m_netMonitor.setEnabled(enable);
+    if (isChinese()) {
+        SetWindowTextW(m_lblStatus, enable ? L"已启用网卡监控触发。" : L"已关闭网卡监控触发。");
+    } else {
+        SetWindowTextW(m_lblStatus, enable ? L"Network-triggered action enabled." : L"Network-triggered action disabled.");
+    }
+}
+
+void MainWindow::onActionChanged() {
+    if (Button_GetCheck(m_radioReboot) == BST_CHECKED) {
+        SetWindowTextW(m_lblStatus, isChinese() ? L"动作已设置为重启。" : L"Action set to reboot.");
+    } else if (Button_GetCheck(m_radioSleep) == BST_CHECKED) {
+        SetWindowTextW(m_lblStatus, isChinese() ? L"动作已设置为睡眠。" : L"Action set to sleep.");
+    } else {
+        SetWindowTextW(m_lblStatus, isChinese() ? L"动作已设置为关机。" : L"Action set to shutdown.");
+    }
+}
+
+void MainWindow::onSaveSettings() {
+    onApplyNetMonitor();
+
+    int hours = getEditInt(m_editHours);
+    int minutes = getEditInt(m_editMinutes);
+    int seconds = getEditInt(m_editSeconds);
+
+    m_settings.data.schedulerSeconds = hours * 3600 + minutes * 60 + seconds;
+    m_settings.data.netMonEnabled = Button_GetCheck(m_chkNetEnable) == BST_CHECKED;
+    m_settings.data.netThresholdKBps = getEditDouble(m_editThreshold, 10.0);
+    m_settings.data.netDurationMinutes = getEditInt(m_editDuration, 1);
+    if (m_settings.data.netDurationMinutes < 1) {
+        m_settings.data.netDurationMinutes = 1;
+    }
+    m_settings.data.language = ComboBox_GetCurSel(m_cmbLanguage) == 1 ? 1 : 0;
+    m_settings.data.minimizeToTray = Button_GetCheck(m_chkMinimizeToTray) == BST_CHECKED;
+
+    int selected = ComboBox_GetCurSel(m_cmbAdapter);
+    if (selected != CB_ERR) {
+        m_settings.data.netAdapterIndex = static_cast<DWORD>(ComboBox_GetItemData(m_cmbAdapter, selected));
+    }
+
+    if (Button_GetCheck(m_radioReboot) == BST_CHECKED) {
+        m_settings.data.action = 1;
+    } else if (Button_GetCheck(m_radioSleep) == BST_CHECKED) {
+        m_settings.data.action = 2;
+    } else {
+        m_settings.data.action = 0;
+    }
+
+    m_settings.save();
+    SetWindowTextW(m_lblStatus, isChinese() ? L"设置已保存。" : L"Settings saved.");
+}
+
+void MainWindow::addTrayIcon() {
+    if (m_trayAdded) {
+        return;
+    }
+
+    m_nid = {};
+    m_nid.cbSize = sizeof(m_nid);
+    m_nid.hWnd = m_hwnd;
+    m_nid.uID = 1;
+    m_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    m_nid.uCallbackMessage = WM_TRAYICON;
+    m_nid.hIcon = static_cast<HICON>(LoadImageW(m_hInstance, MAKEINTRESOURCEW(IDI_TRAY), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    wcscpy_s(m_nid.szTip, isChinese() ? L"自动关机" : L"AutoShutdown");
+
+    m_trayAdded = Shell_NotifyIconW(NIM_ADD, &m_nid) == TRUE;
+}
+
+void MainWindow::removeTrayIcon() {
+    if (m_trayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &m_nid);
+        m_trayAdded = false;
+    }
+}
+
+void MainWindow::showBalloon(const wchar_t* title, const wchar_t* msg) {
+    if (!m_trayAdded) {
+        return;
+    }
+
+    NOTIFYICONDATAW balloon = m_nid;
+    balloon.uFlags = NIF_INFO;
+    wcscpy_s(balloon.szInfoTitle, title);
+    wcscpy_s(balloon.szInfo, msg);
+    balloon.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &balloon);
+}
